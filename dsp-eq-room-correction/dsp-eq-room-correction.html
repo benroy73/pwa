@@ -229,6 +229,15 @@
                 <button class="btn" id="btnToggleMic">Start Microphone</button>
                 <button class="btn btn-secondary" id="btnResetPeaks" disabled>Reset Live Peaks</button>
             </div>
+            <div class="step-controls" style="margin-top: 10px;">
+                <button class="btn btn-secondary" id="btnLoadMicCal">Load Mic Calibration</button>
+                <button class="btn btn-danger" id="btnClearMicCal" style="display:none;">Clear</button>
+                <label class="nvs-check" id="micCalApplyLabel" style="display:none;">
+                    <input type="checkbox" id="micCalApply" checked> Apply
+                </label>
+                <input type="file" id="micCalFileInput" accept=".txt,.cal,.csv,text/plain" style="display:none;">
+            </div>
+            <div id="micCalInfo" style="margin-top: 8px; font-size: 11px; color: var(--text-muted);">No calibration loaded (microphone treated as flat).</div>
         </div>
 
         <!-- Playback Group -->
@@ -364,7 +373,7 @@
             </div>
             <div class="legend-item" id="legendLive">
                 <span class="legend-swatch" style="border-top-color:#10b981; border-top-width:2px;"></span>
-                <span>Microphone recording (peak hold, level-matched like the saved profile)</span>
+                <span id="legendLiveLabel">Microphone recording (peak hold, level-matched like the saved profile)</span>
             </div>
         </div>
     </div>
@@ -464,6 +473,14 @@
                 customTargetProfile = JSON.parse(savedTarget);
             } catch (e) {}
         }
+        try {
+            const savedCal = localStorage.getItem('esp32_mic_cal');
+            if (savedCal) {
+                const c = JSON.parse(savedCal);
+                if (c && Array.isArray(c.points) && c.points.length) micCal = c;
+            }
+        } catch (e) {}
+        updateMicCalUi();
         updateBadges();
         resizeCanvas();
     });
@@ -526,6 +543,8 @@
         document.getElementById('legendTargetLabel').innerText = 'Target: ' + sel.text;
         document.getElementById('legendTarget').classList.toggle('inactive', targetSelect.value === 'custom' && !customTargetProfile);
         document.getElementById('legendSource').classList.toggle('inactive', !sourceProfile);
+        document.getElementById('legendLiveLabel').innerText = 'Microphone recording (peak hold, level-matched' +
+            (micCalActive() ? ', mic calibration applied' : '') + ')';
         document.getElementById('legendLive').classList.toggle('inactive', !hasRecording);
     }
 
@@ -835,16 +854,83 @@
         }
     }
 
+    // ---- Microphone calibration ----
+    // A calibration file lists the microphone's own response as "frequency  dB" lines (dB relative to its
+    // 1 kHz sensitivity). Lines starting with * or " (header/comments) are skipped. Removing that response
+    // from the recording leaves the response of the speaker alone.
+    let micCal = null;   // { name, points: [{f, db}] sorted by frequency }
+
+    function parseMicCalibration(text) {
+        const points = [];
+        text.split(/\r?\n/).forEach(line => {
+            const t = line.trim();
+            if (!t || t[0] === '*' || t[0] === '"' || t[0] === '#' || t[0] === ';') return;
+            const parts = t.split(/[\s,;]+/);
+            if (parts.length < 2) return;
+            const f = parseFloat(parts[0]);
+            const db = parseFloat(parts[1]);
+            if (isFinite(f) && isFinite(db) && f > 0) points.push({ f, db });
+        });
+        points.sort((a, b) => a.f - b.f);
+        return points;
+    }
+
+    // Linear interpolation on a log-frequency axis; flat beyond the ends of the file
+    function micCalAt(freq) {
+        const p = micCal.points;
+        if (freq <= p[0].f) return p[0].db;
+        if (freq >= p[p.length - 1].f) return p[p.length - 1].db;
+        let lo = 0, hi = p.length - 1;
+        while (hi - lo > 1) {
+            const mid = (lo + hi) >> 1;
+            if (p[mid].f <= freq) lo = mid; else hi = mid;
+        }
+        const x = (Math.log(freq) - Math.log(p[lo].f)) / (Math.log(p[hi].f) - Math.log(p[lo].f));
+        return p[lo].db + x * (p[hi].db - p[lo].db);
+    }
+
+    function micCalActive() {
+        return !!(micCal && micCal.points.length && document.getElementById('micCalApply').checked);
+    }
+
+    function updateMicCalUi() {
+        const info = document.getElementById('micCalInfo');
+        document.getElementById('btnClearMicCal').style.display = micCal ? 'inline-flex' : 'none';
+        document.getElementById('micCalApplyLabel').style.display = micCal ? 'inline-flex' : 'none';
+        if (micCal) {
+            const p = micCal.points;
+            info.innerText = micCal.name + ': ' + p.length + ' points, ' + Math.round(p[0].f) + ' Hz - ' +
+                Math.round(p[p.length - 1].f) + ' Hz' + (micCalActive() ? ' (applied to recordings)' : ' (loaded, not applied)');
+        } else {
+            info.innerText = 'No calibration loaded (microphone treated as flat).';
+        }
+        updateLegend();
+    }
+
+    function setMicCalibration(cal) {
+        micCal = cal;
+        try {
+            if (cal) localStorage.setItem('esp32_mic_cal', JSON.stringify(cal));
+            else localStorage.removeItem('esp32_mic_cal');
+        } catch (e) {}
+        updateMicCalUi();
+        drawChart();
+    }
+
     // Level-matches the recording to the 500 Hz - 2 kHz average and limits it to +/-24 dB.
     // The chart preview and the saved profile both use this, so what you see is what gets saved.
     // Returns null while nothing audible has been captured.
     function getNormalizedRecording() {
         if (!activeSpectrum.some(v => v > -99)) return null;
+        // Remove the microphone's own response first (if a calibration is loaded and applied)
+        const spectrum = micCalActive()
+            ? activeSpectrum.map((v, i) => v - micCalAt(FREQUENCIES[i]))
+            : activeSpectrum;
         const midIndices = FREQUENCIES.map((f, i) => (f >= 500 && f <= 2000) ? i : -1).filter(i => i !== -1);
-        const midAvg = midIndices.reduce((acc, idx) => acc + activeSpectrum[idx], 0) / (midIndices.length || 1);
+        const midAvg = midIndices.reduce((acc, idx) => acc + spectrum[idx], 0) / (midIndices.length || 1);
         return FREQUENCIES.map((f, i) => ({
             f: f,
-            v: Math.max(-24, Math.min(24, activeSpectrum[i] - midAvg))
+            v: Math.max(-24, Math.min(24, spectrum[i] - midAvg))
         }));
     }
 
@@ -1100,6 +1186,37 @@
         statusMsg.innerText = exportMode === 'response'
             ? "Status: Exported. In the firmware Web UI choose 'Fit to a measurement...' and load this file."
             : "Status: Exported the correction curve.";
+    });
+
+    // ---- Microphone calibration file ----
+    document.getElementById('btnLoadMicCal').addEventListener('click', () => document.getElementById('micCalFileInput').click());
+    document.getElementById('micCalFileInput').addEventListener('change', (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = (event) => {
+            const points = parseMicCalibration(String(event.target.result));
+            if (points.length < 2) {
+                statusMsg.innerText = "Status: No frequency/dB pairs found in that calibration file.";
+                logEvent('Mic calibration load failed: ' + file.name);
+            } else {
+                setMicCalibration({ name: file.name, points });
+                statusMsg.innerText = "Status: Mic calibration loaded (" + points.length + " points). New and existing recordings are corrected.";
+                logEvent('Mic calibration loaded: ' + file.name + ', ' + points.length + ' points');
+            }
+            e.target.value = '';   // allow loading the same file again
+        };
+        reader.readAsText(file);
+    });
+    document.getElementById('btnClearMicCal').addEventListener('click', () => {
+        setMicCalibration(null);
+        statusMsg.innerText = "Status: Mic calibration cleared.";
+        logEvent('Mic calibration cleared');
+    });
+    document.getElementById('micCalApply').addEventListener('change', () => {
+        updateMicCalUi();
+        drawChart();
+        logEvent('Mic calibration ' + (micCalActive() ? 'applied' : 'not applied'));
     });
 
     // ---- Squeezelite-ESP32 NVS equalizer values ----

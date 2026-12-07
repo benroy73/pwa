@@ -18,7 +18,7 @@ bundle install
 Run the jekyll server to simulate Github pages locally.
 
 ```
-bundle exec jekyll serve
+bundle exec jekyll serve --host 0.0.0.0
 open http://127.0.0.1:4000
 ```
 
