@@ -343,12 +343,13 @@
                 Export REW File (.txt)
             </button>
             <button class="btn btn-secondary" id="btnShowNvs" disabled>Show Squeezelite NVS EQ</button>
+            <button class="btn btn-secondary" id="btnShowEsphome" disabled>Show ESPHome EQ 15 Band</button>
             <label class="nvs-check">
                 <input type="checkbox" id="nvsCutOnly" checked> Cut only (avoid clipping)
             </label>
         </div>
         <div class="nvs-panel" id="nvsPanel">
-            <div>Squeezelite-ESP32 NVS <b>equalizer</b> value (10 bands, dB, 31 Hz to 16 kHz):</div>
+            <div id="nvsTitle"></div>
             <div class="nvs-value" id="nvsValue"></div>
             <div class="nvs-bands" id="nvsBands"></div>
             <div class="step-controls">
@@ -459,6 +460,7 @@
 
     const btnExportREW = document.getElementById('btnExportREW');
     const btnShowNvs = document.getElementById('btnShowNvs');
+    const btnShowEsphome = document.getElementById('btnShowEsphome');
 
     window.addEventListener('load', () => {
         const savedSource = localStorage.getItem('esp32_source_profile');
@@ -511,12 +513,14 @@
             btnExportSourceJson.disabled = false;
             btnExportREW.disabled = false;
             btnShowNvs.disabled = false;
+            btnShowEsphome.disabled = false;
         } else {
             srcBadge.innerText = "No Data";
             srcBadge.classList.remove('badge-active');
             btnExportSourceJson.disabled = true;
             btnExportREW.disabled = true;
             btnShowNvs.disabled = true;
+            btnShowEsphome.disabled = true;
             document.getElementById('nvsPanel').classList.remove('open');
         }
 
@@ -1219,12 +1223,42 @@
         logEvent('Mic calibration ' + (micCalActive() ? 'applied' : 'not applied'));
     });
 
-    // ---- Squeezelite-ESP32 NVS equalizer values ----
-    const NVS_BANDS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
-    const NVS_LIMIT_DB = 13;   // assumed +/-13 dB per band (ESP-ADF's default band gain is -13 dB)
+    // ---- Equalizer values for devices with fixed-band graphic EQs ----
+    const EQ_MODES = {
+        nvs: {
+            name: 'Squeezelite NVS',
+            bands: [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000],
+            limit: 13,   // assumed +/-13 dB (ESP-ADF's default band gain is -13 dB; the docs give no range)
+            title: 'Squeezelite-ESP32 NVS <b>equalizer</b> value (10 bands, dB, 31 Hz to 16 kHz):',
+            usage: 'Paste into the NVS "equalizer" parameter. The values are whole dB, one per band.'
+        },
+        esphome: {
+            name: 'ESPHome EQ 15 Band',
+            bands: [20, 31.5, 50, 80, 125, 200, 315, 500, 800, 1250, 2000, 3150, 5000, 8000, 16000],
+            limit: 15,   // the sliders in the device page run from -15 dB
+            title: 'ESPHome <b>EQ 15 Band</b> slider values (dB, 20 Hz to 16 kHz, in slider order):',
+            usage: 'Set each slider to its value, top to bottom. Use the same values on the Right sliders if the device has them. The values are whole dB.'
+        }
+    };
+    let eqMode = 'nvs';
     let nvsText = '';
 
-    function computeNvsValues() {
+    function formatBandHz(f) {
+        return f >= 1000 ? (f / 1000) + ' kHz' : f + ' Hz';
+    }
+
+    // Each band covers the span between the geometric midpoints to its neighbours; the outer bands
+    // extend the same distance outwards. For octave-spaced bands this is one octave around the centre.
+    function eqBandEdges(bands) {
+        return bands.map((c, i) => {
+            const lo = i > 0 ? Math.sqrt(bands[i - 1] * c) : c / Math.sqrt(bands[1] / c);
+            const hi = i < bands.length - 1 ? Math.sqrt(c * bands[i + 1]) : c * Math.sqrt(c / bands[i - 1]);
+            return { lo, hi };
+        });
+    }
+
+    function computeEqValues(mode) {
+        const cfg = EQ_MODES[mode];
         if (!sourceProfile) return null;
         const activePreset = targetSelect.value;
         const targetCurve = activePreset === 'custom' ? customTargetProfile : getPresetTargetCurve(activePreset);
@@ -1241,10 +1275,8 @@
         const src = applyOctaveSmoothing(sourceProfile, smoothingValue);
         const tgt = applyOctaveSmoothing(targetCurve, smoothingValue);
 
-        // Correction (target - source), averaged over one octave centred on each band
-        const raw = NVS_BANDS.map(center => {
-            const lo = center / Math.SQRT2;
-            const hi = center * Math.SQRT2;
+        // Correction (target - source), averaged over each band's span
+        const raw = eqBandEdges(cfg.bands).map(({ lo, hi }) => {
             let sum = 0, n = 0;
             FREQUENCIES.forEach((f, i) => {
                 if (f >= lo && f <= hi) { sum += tgt[i].v - src[i].v; n++; }
@@ -1260,43 +1292,47 @@
 
         const values = raw.map(v => {
             const r = Math.round(v + shift);
-            return Math.max(-NVS_LIMIT_DB, Math.min(NVS_LIMIT_DB, r)) + 0;   // "+ 0" turns -0 into 0
+            return Math.max(-cfg.limit, Math.min(cfg.limit, r)) + 0;   // "+ 0" turns -0 into 0
         });
         return { values, shift };
     }
 
-    function showNvsValues() {
-        const result = computeNvsValues();
+    function showEqValues(mode) {
+        eqMode = mode;
+        const cfg = EQ_MODES[mode];
+        const result = computeEqValues(mode);
         if (!result) return;
         nvsText = result.values.join(',');
 
+        document.getElementById('nvsTitle').innerHTML = cfg.title;
         document.getElementById('nvsValue').innerText = nvsText;
-        document.getElementById('nvsBands').innerHTML = NVS_BANDS.map((f, i) =>
-            '<div class="nvs-band">' + (f >= 1000 ? (f / 1000) + ' kHz' : f + ' Hz') +
+        document.getElementById('nvsBands').innerHTML = cfg.bands.map((f, i) =>
+            '<div class="nvs-band">' + formatBandHz(f) +
             '<b>' + (result.values[i] > 0 ? '+' : '') + result.values[i] + ' dB</b></div>'
         ).join('');
 
-        let note = 'Paste into the NVS "equalizer" parameter. The values are whole dB, one per band.';
+        let note = cfg.usage;
         if (result.shift < 0) note += ' All bands were lowered by ' + (-result.shift).toFixed(1) + ' dB so none boost; turn the player volume up to compensate.';
-        note += ' Bands outside the range your sweep actually covered (often 31 Hz and 16 kHz) reflect room noise, so treat them with caution.';
+        note += ' Bands outside the range your sweep actually covered (often the lowest and highest ones) reflect room noise, so treat them with caution.';
         document.getElementById('nvsNote').innerText = note;
 
         document.getElementById('nvsPanel').classList.add('open');
-        logEvent('NVS equalizer values: ' + nvsText);
-        statusMsg.innerText = "Status: Squeezelite NVS equalizer values calculated.";
+        logEvent(cfg.name + ' EQ values: ' + nvsText);
+        statusMsg.innerText = "Status: " + cfg.name + " equalizer values calculated.";
     }
 
-    btnShowNvs.addEventListener('click', showNvsValues);
+    btnShowNvs.addEventListener('click', () => showEqValues('nvs'));
+    btnShowEsphome.addEventListener('click', () => showEqValues('esphome'));
     // Keep an open panel in step with the settings it was calculated from
     [document.getElementById('nvsCutOnly'), targetSelect, smoothingSelect].forEach(el =>
         el.addEventListener('change', () => {
-            if (document.getElementById('nvsPanel').classList.contains('open')) showNvsValues();
+            if (document.getElementById('nvsPanel').classList.contains('open')) showEqValues(eqMode);
         })
     );
     document.getElementById('btnCopyNvs').addEventListener('click', async () => {
         try {
             await navigator.clipboard.writeText(nvsText);
-            statusMsg.innerText = "Status: NVS equalizer value copied to clipboard.";
+            statusMsg.innerText = "Status: " + EQ_MODES[eqMode].name + " values copied to clipboard.";
         } catch (e) {
             statusMsg.innerText = "Status: Could not copy automatically - select the value above and copy it manually.";
         }
