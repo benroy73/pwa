@@ -188,6 +188,9 @@
       margin-bottom: 4px;
     }
 
+    .outage-item.candidate { border-left-color: var(--accent-amber); }
+    .outage-item.candidate h4 { color: var(--accent-amber); }
+
     .outage-detail {
       font-size: 0.875rem;
       color: var(--text-muted);
@@ -257,6 +260,7 @@
       </div>
       <div id="coordsDisplay" class="coords-info">Tap below to scan current position</div>
       <div id="warnBox" class="warn-box"></div>
+      <div id="noteBox" class="coords-info" style="display: none;"></div>
       
       <button id="homeBtn" class="btn" style="display: none;" onclick="checkHome()">Check Home</button>
       <button id="checkBtn" class="btn" onclick="getLocationAndCheck()">Check My Location</button>
@@ -285,6 +289,12 @@
     <div id="resultsCard" class="card" style="display: none;">
       <h3 style="margin-bottom: 12px; font-size: 1.1rem;">Active Outage Details</h3>
       <div id="resultsContainer"></div>
+    </div>
+
+    <div id="candidatesCard" class="card" style="display: none;">
+      <h3 style="margin-bottom: 8px; font-size: 1.1rem;">Outages near this location</h3>
+      <div id="candidatesIntro" class="outage-detail"></div>
+      <div id="candidatesContainer"></div>
     </div>
 
     <div class="card">
@@ -325,7 +335,18 @@
       try {
         const h = JSON.parse(localStorage.getItem(HOME_KEY));
         if (h && Number.isFinite(h.lat) && Number.isFinite(h.lon) &&
-            Math.abs(h.lat) <= 90 && Math.abs(h.lon) <= 180) return h;
+            Math.abs(h.lat) <= 90 && Math.abs(h.lon) <= 180) {
+          // tracked: outages at home, remembered by SCL's own IDs so they can
+          // still be looked up if the feed stops providing outage polygons.
+          const tracked = (Array.isArray(h.tracked) ? h.tracked : [])
+            .filter(t => t && (t.id || t.identifier))
+            .map(t => ({
+              id: String(t.id || ""),
+              identifier: String(t.identifier || ""),
+              ...(Number.isFinite(t.clearedAt) ? { clearedAt: t.clearedAt } : {})
+            }));
+          return { lat: h.lat, lon: h.lon, tracked };
+        }
       } catch (e) { /* unavailable or corrupt: treat as no home */ }
       return null;
     }
@@ -350,7 +371,10 @@
       document.getElementById("checkBtn").className = home ? "btn btn-secondary" : "btn";
       document.getElementById("homeBar").style.display = home ? "flex" : "none";
       if (home) {
-        document.getElementById("homeLabel").innerText = "Home saved on this device";
+        const live = home.tracked.filter(t => !t.clearedAt);
+        document.getElementById("homeLabel").innerText = live.length
+          ? `Home saved · tracking outage #${live.map(t => t.identifier || t.id).join(", #")}`
+          : "Home saved on this device";
       }
       const canSave = lastChecked && !(home && sameSpot(home, lastChecked));
       document.getElementById("saveHomeWrap").style.display = canSave ? "block" : "none";
@@ -360,7 +384,8 @@
       if (!lastChecked) return;
       const home = {
         lat: Number(lastChecked.lat.toFixed(5)),
-        lon: Number(lastChecked.lon.toFixed(5))
+        lon: Number(lastChecked.lon.toFixed(5)),
+        tracked: lastChecked.tracked || []
       };
       if (!storeHome(home)) {
         const warnBox = document.getElementById("warnBox");
@@ -437,49 +462,133 @@
       }
     }
 
-    // Resolves to { matches, error }. A failed feed must never look like
-    // "no outage", so the error is carried through to the UI.
-    async function checkSCL(lat, lon) {
+    const PIN_MATCH_DEG = 0.003;        // a pin this close counts as "at this location"
+    const CANDIDATE_RADIUS_MI = 1;      // pin-only outages listed within this distance
+    const CLEARED_KEEP_MS = 24 * 60 * 60 * 1000;
+    let currentCandidates = [];
+
+    function haversineMi(lat1, lon1, lat2, lon2) {
+      const rad = Math.PI / 180;
+      const dLat = (lat2 - lat1) * rad, dLon = (lon2 - lon1) * rad;
+      const a = Math.sin(dLat / 2) ** 2 +
+        Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLon / 2) ** 2;
+      return 2 * 3958.7613 * Math.asin(Math.sqrt(a));
+    }
+
+    // SCL's own IDs for an event. Either may be present; match on whichever is.
+    function eventRef(item) {
+      return {
+        id: item.id == null ? "" : String(item.id),
+        identifier: item.identifier == null ? "" : String(item.identifier)
+      };
+    }
+
+    function refMatches(ref, item) {
+      const r = eventRef(item);
+      return Boolean((ref.identifier && ref.identifier === r.identifier) ||
+                     (ref.id && ref.id === r.id));
+    }
+
+    function toMatch(item) {
+      return {
+        provider: "Seattle City Light",
+        id: item.identifier || item.id || "N/A",
+        ref: eventRef(item),
+        status: item.status || "Active",
+        cause: item.cause || "Under Investigation",
+        customers: item.numPeople ?? "N/A",
+        ert: formatEpochMs(item.etrTime)
+      };
+    }
+
+    // Resolves to an object; a failed feed carries `error` and must never look
+    // like "no outage".
+    //   matches       outages covering the location (polygon, or a pin right on it)
+    //   trackedFound  saved-ID outages still listed that matches didn't already cover
+    //   trackedGone   saved-ID refs no longer in the feed
+    //   candidates    pin-only outages (no polygon) within CANDIDATE_RADIUS_MI
+    async function checkSCL(lat, lon, tracked = []) {
       try {
         const data = await fetchJson(SCL_URL);
         if (!Array.isArray(data)) throw new Error("unexpected response format");
 
         const [targetX, targetY] = latlonToWebMercator(lat, lon);
-        const matches = [];
+        const matches = [], candidates = [];
+        let pinOnly = 0;
 
         for (const item of data) {
-          const rings = [];
-          const rawRings = item.polygons?.rings || [];
-          for (const r of rawRings) {
-            if (Array.isArray(r) && r.length >= 3) rings.push(r);
-          }
+          const rings = (item.polygons?.rings || []).filter(r => Array.isArray(r) && r.length >= 3);
+          const pinLat = Number(item.latitude), pinLon = Number(item.longitude);
+          const hasPin = item.latitude != null && item.longitude != null &&
+                         Number.isFinite(pinLat) && Number.isFinite(pinLon);
 
-          let isInside = false;
-          if (rings.length > 0) {
-            isInside = rings.some(r => ringContains(r, targetX, targetY) || ringContains(r, lon, lat));
-          }
-
-          if (!isInside && item.latitude && item.longitude) {
-            const dist = Math.hypot(lat - item.latitude, lon - item.longitude);
-            if (dist <= 0.003) isInside = true;
+          let isInside = rings.some(r => ringContains(r, targetX, targetY) || ringContains(r, lon, lat));
+          if (!isInside && hasPin && Math.hypot(lat - pinLat, lon - pinLon) <= PIN_MATCH_DEG) {
+            isInside = true;
           }
 
           if (isInside) {
-            matches.push({
-              provider: "Seattle City Light",
-              id: item.identifier || item.id || "N/A",
-              status: item.status || "Active",
-              cause: item.cause || "Under Investigation",
-              customers: item.numPeople ?? "N/A",
-              ert: formatEpochMs(item.etrTime)
-            });
+            matches.push(toMatch(item));
+          } else if (rings.length === 0) {
+            pinOnly++;
+            if (hasPin) {
+              const distance = haversineMi(lat, lon, pinLat, pinLon);
+              if (distance <= CANDIDATE_RADIUS_MI) candidates.push({ ...toMatch(item), distance });
+            }
           }
         }
-        return { matches, error: null };
+        candidates.sort((x, y) => x.distance - y.distance);
+
+        const trackedFound = [], trackedGone = [];
+        for (const ref of tracked) {
+          const item = data.find(it => refMatches(ref, it));
+          if (!item) trackedGone.push(ref);
+          else if (!matches.some(m => refMatches(ref, { id: m.ref.id, identifier: m.ref.identifier }))) {
+            trackedFound.push({ ...toMatch(item), byId: true });
+          }
+        }
+        return { matches, candidates: candidates.slice(0, 5), trackedFound, trackedGone, pinOnly, error: null };
       } catch (e) {
         console.error("SCL fetch failed:", e);
-        return { matches: [], error: e.name === "AbortError" ? "timed out" : e.message };
+        return { matches: [], candidates: [], trackedFound: [], trackedGone: [], pinOnly: 0,
+                 error: e.name === "AbortError" ? "timed out" : e.message };
       }
+    }
+
+    function trackOutage(index) {
+      const home = loadHome(), c = currentCandidates[index];
+      if (!home || !c) return;
+      home.tracked = [{ id: c.ref.id, identifier: c.ref.identifier }];
+      if (!storeHome(home)) {
+        const warnBox = document.getElementById("warnBox");
+        warnBox.innerHTML = "Couldn't save: this browser is blocking local storage.";
+        warnBox.style.display = "block";
+        return;
+      }
+      checkHome();
+    }
+
+    function untrackHome() {
+      const home = loadHome();
+      if (!home) return;
+      home.tracked = [];
+      storeHome(home);
+      checkHome();
+    }
+
+    function renderOutageCard(o) {
+      return `
+          <div class="outage-item">
+            <h4>${escapeHtml(o.provider)} (ID: ${escapeHtml(o.id)})</h4>
+            <div class="outage-detail">
+              <strong>Status:</strong> ${escapeHtml(o.status)}<br/>
+              <strong>Est. Restoration (ETR):</strong> ${escapeHtml(o.ert)}<br/>
+              <strong>Customers Affected:</strong> ${escapeHtml(o.customers)}<br/>
+              <strong>Cause:</strong> ${escapeHtml(o.cause)}${o.byId
+                ? '<br/><em>Found by your saved outage ID (SCL no longer provides its map area).</em>' +
+                  '<br/><span class="toggle-link" style="margin-top: 6px;" onclick="untrackHome()">Not your outage? Choose again</span>' : ""}
+            </div>
+          </div>`;
     }
 
     async function executeCheck(lat, lon, label = "Testing") {
@@ -487,50 +596,105 @@
       const statusText = document.getElementById("statusText");
       const coordsDisplay = document.getElementById("coordsDisplay");
       const warnBox = document.getElementById("warnBox");
+      const noteBox = document.getElementById("noteBox");
       const resultsCard = document.getElementById("resultsCard");
       const resultsContainer = document.getElementById("resultsContainer");
+      const candidatesCard = document.getElementById("candidatesCard");
 
       statusIcon.className = "status-icon";
       statusText.innerHTML = '<span class="spinner"></span> Querying Seattle City Light...';
       coordsDisplay.innerText = `${label}: ${lat.toFixed(5)}, ${lon.toFixed(5)}`;
       document.getElementById("saveHomeWrap").style.display = "none";
       warnBox.style.display = "none";
+      noteBox.style.display = "none";
 
-      const scl = await checkSCL(lat, lon);
+      const home = loadHome();
+      const atHome = Boolean(home && sameSpot(home, { lat, lon }));
+      const tracked = atHome ? home.tracked : [];
+
+      const scl = await checkSCL(lat, lon, tracked);
+      const shown = [...scl.matches, ...scl.trackedFound];
+
+      // Keep the saved home's tracked IDs current (only on a successful read).
+      if (atHome && !scl.error) {
+        let next = tracked;
+        if (scl.matches.length > 0) {
+          next = scl.matches.map(m => ({ ...m.ref }));
+        } else if (tracked.length > 0) {
+          const goneKeys = new Set(scl.trackedGone.map(r => r.identifier + "|" + r.id));
+          next = tracked
+            .map(t => goneKeys.has(t.identifier + "|" + t.id)
+              ? { id: t.id, identifier: t.identifier, clearedAt: t.clearedAt || Date.now() }
+              : { id: t.id, identifier: t.identifier })
+            .filter(t => !t.clearedAt || Date.now() - t.clearedAt < CLEARED_KEEP_MS);
+        }
+        if (JSON.stringify(next) !== JSON.stringify(tracked)) {
+          home.tracked = next;
+          storeHome(home);
+        }
+      }
+      const cleared = atHome && !scl.error && shown.length === 0
+        ? (loadHome()?.tracked || []).filter(t => t.clearedAt) : [];
 
       if (scl.error) {
         warnBox.innerHTML = `<strong>SCL</strong> could not be checked: ${escapeHtml(scl.error)}`;
         warnBox.style.display = "block";
       }
 
-      if (scl.matches.length > 0) {
-        statusIcon.className = "status-icon outage";
-        statusText.innerText = `Outage Detected (${scl.matches.length})`;
-
-        resultsContainer.innerHTML = scl.matches.map(o => `
-          <div class="outage-item">
-            <h4>${escapeHtml(o.provider)} (ID: ${escapeHtml(o.id)})</h4>
+      // Pin-only outages near this spot, so the user can pick theirs and track it.
+      // Not offered while reporting a restored outage, or when one is already tracked.
+      currentCandidates = shown.length === 0 && !scl.error && cleared.length === 0 ? scl.candidates : [];
+      if (currentCandidates.length > 0) {
+        document.getElementById("candidatesIntro").innerText = atHome
+          ? "SCL no longer shares outage areas, so we can't tell which of these covers your home. Tap the one that does to keep checking it by ID."
+          : "SCL no longer shares outage areas, so we can't tell which of these covers this spot. To track one, check your saved home location.";
+        document.getElementById("candidatesContainer").innerHTML = currentCandidates.map((c, i) => `
+          <div class="outage-item candidate">
+            <h4>#${escapeHtml(c.id)} · ${c.distance.toFixed(2)} mi away</h4>
             <div class="outage-detail">
-              <strong>Status:</strong> ${escapeHtml(o.status)}<br/>
-              <strong>Est. Restoration (ETR):</strong> ${escapeHtml(o.ert)}<br/>
-              <strong>Customers Affected:</strong> ${escapeHtml(o.customers)}<br/>
-              <strong>Cause:</strong> ${escapeHtml(o.cause)}
+              <strong>Status:</strong> ${escapeHtml(c.status)}<br/>
+              <strong>Est. Restoration (ETR):</strong> ${escapeHtml(c.ert)}<br/>
+              <strong>Customers Affected:</strong> ${escapeHtml(c.customers)}
             </div>
-          </div>
-        `).join("");
+            ${atHome ? `<button class="btn btn-secondary" style="margin-top: 8px; padding: 10px; font-size: 0.85rem;" onclick="trackOutage(${i})">This is my outage</button>` : ""}
+          </div>`).join("");
+        candidatesCard.style.display = "block";
+      } else {
+        candidatesCard.style.display = "none";
+        document.getElementById("candidatesContainer").innerHTML = "";
+      }
 
+      if (shown.length > 0) {
+        statusIcon.className = "status-icon outage";
+        statusText.innerText = `Outage Detected (${shown.length})`;
+        resultsContainer.innerHTML = shown.map(renderOutageCard).join("");
         resultsCard.style.display = "block";
       } else if (scl.error) {
         statusIcon.className = "status-icon warn";
         statusText.innerText = "Couldn't check Seattle City Light";
         resultsCard.style.display = "none";
+      } else if (cleared.length > 0) {
+        const t = cleared[0];
+        statusIcon.className = "status-icon clear";
+        statusText.innerText = `Outage #${t.identifier || t.id} is no longer listed`;
+        noteBox.innerText = "SCL dropped it from the map " +
+          new Date(t.clearedAt).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) +
+          ", so power is likely restored.";
+        noteBox.style.display = "block";
+        resultsCard.style.display = "none";
+      } else if (currentCandidates.length > 0) {
+        statusIcon.className = "status-icon warn";
+        statusText.innerText = `Can't confirm: ${currentCandidates.length} outage${currentCandidates.length === 1 ? "" : "s"} within ${CANDIDATE_RADIUS_MI} mi`;
+        resultsCard.style.display = "none";
       } else {
         statusIcon.className = "status-icon clear";
-        statusText.innerText = "No Active SCL Outage Found";
+        statusText.innerText = scl.pinOnly > 0
+          ? `No SCL outage within ${CANDIDATE_RADIUS_MI} mi`
+          : "No Active SCL Outage Found";
         resultsCard.style.display = "none";
       }
 
-      lastChecked = { lat, lon };
+      lastChecked = { lat, lon, tracked: scl.error ? [] : scl.matches.map(m => ({ ...m.ref })) };
       refreshHomeUI();
     }
 
