@@ -131,6 +131,26 @@
       opacity: 0.8;
     }
 
+    .btn-secondary {
+      background-color: #334155;
+      color: var(--text-main);
+    }
+
+    .home-bar {
+      display: none;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-top: 12px;
+      font-size: 0.8rem;
+      color: var(--text-muted);
+    }
+
+    .home-bar .toggle-link {
+      margin-top: 0;
+      flex-shrink: 0;
+    }
+
     .toggle-link {
       display: inline-block;
       font-size: 0.8rem;
@@ -188,6 +208,7 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 12px;
       background-color: rgba(255, 255, 255, 0.05);
       padding: 12px 16px;
       border-radius: 12px;
@@ -195,6 +216,11 @@
       text-decoration: none;
       font-size: 0.9rem;
       font-weight: 500;
+    }
+
+    .utility-link span:last-child {
+      white-space: nowrap;
+      flex-shrink: 0;
     }
 
     .utility-link:active {
@@ -232,7 +258,16 @@
       <div id="coordsDisplay" class="coords-info">Tap below to scan current position</div>
       <div id="warnBox" class="warn-box"></div>
       
+      <button id="homeBtn" class="btn" style="display: none;" onclick="checkHome()">Check Home</button>
       <button id="checkBtn" class="btn" onclick="getLocationAndCheck()">Check My Location</button>
+
+      <div id="homeBar" class="home-bar">
+        <span id="homeLabel"></span>
+        <span class="toggle-link" onclick="clearHome()">Remove home</span>
+      </div>
+      <div id="saveHomeWrap" style="display: none; text-align: center;">
+        <span class="toggle-link" onclick="saveHome()">Save this location as home</span>
+      </div>
 
       <div style="text-align: center;">
         <span class="toggle-link" onclick="toggleManualEntry()">Enter location manually instead</span>
@@ -259,8 +294,16 @@
           <span>Seattle City Light (SCL)</span>
           <span>Report &rarr;</span>
         </a>
+        <a class="utility-link" href="https://outagemap.snopud.com/" target="_blank" rel="noopener">
+          <span>Snohomish PUD</span>
+          <span>Map &rarr;</span>
+        </a>
+        <a class="utility-link" href="https://www.pse.com/en/outage/outage-map" target="_blank" rel="noopener">
+          <span>Puget Sound Energy (PSE)</span>
+          <span>Map &rarr;</span>
+        </a>
         <a class="utility-link" href="https://www.google.com/search?q=what+power+outages+are+near+me" target="_blank" rel="noopener">
-          <span>Outside the SCL area? Outages near me</span>
+          <span>Elsewhere: outages near me</span>
           <span>Search &rarr;</span>
         </a>
       </div>
@@ -270,6 +313,73 @@
   <script>
     const SCL_URL = "https://utilisocial.io/datacapable/v2/p/scl/map/events";
     const FETCH_TIMEOUT_MS = 15000;
+    const HOME_KEY = "outageCheckHome";
+
+    // The home location lives only in this browser's localStorage. It is never
+    // sent anywhere: the SCL feed is fetched whole and compared on-device.
+    // Storage can be missing or throw (private windows, blocked site data), so
+    // every access is wrapped and the page works without it.
+    let lastChecked = null; // { lat, lon } of the most recent completed check
+
+    function loadHome() {
+      try {
+        const h = JSON.parse(localStorage.getItem(HOME_KEY));
+        if (h && Number.isFinite(h.lat) && Number.isFinite(h.lon) &&
+            Math.abs(h.lat) <= 90 && Math.abs(h.lon) <= 180) return h;
+      } catch (e) { /* unavailable or corrupt: treat as no home */ }
+      return null;
+    }
+
+    function storeHome(home) {
+      try {
+        if (home) localStorage.setItem(HOME_KEY, JSON.stringify(home));
+        else localStorage.removeItem(HOME_KEY);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function sameSpot(a, b) {
+      return Math.abs(a.lat - b.lat) < 1e-5 && Math.abs(a.lon - b.lon) < 1e-5;
+    }
+
+    function refreshHomeUI() {
+      const home = loadHome();
+      document.getElementById("homeBtn").style.display = home ? "block" : "none";
+      document.getElementById("checkBtn").className = home ? "btn btn-secondary" : "btn";
+      document.getElementById("homeBar").style.display = home ? "flex" : "none";
+      if (home) {
+        document.getElementById("homeLabel").innerText = "Home saved on this device";
+      }
+      const canSave = lastChecked && !(home && sameSpot(home, lastChecked));
+      document.getElementById("saveHomeWrap").style.display = canSave ? "block" : "none";
+    }
+
+    function saveHome() {
+      if (!lastChecked) return;
+      const home = {
+        lat: Number(lastChecked.lat.toFixed(5)),
+        lon: Number(lastChecked.lon.toFixed(5))
+      };
+      if (!storeHome(home)) {
+        const warnBox = document.getElementById("warnBox");
+        warnBox.innerHTML = "Couldn't save home: this browser is blocking local storage.";
+        warnBox.style.display = "block";
+        return;
+      }
+      refreshHomeUI();
+    }
+
+    function clearHome() {
+      storeHome(null);
+      refreshHomeUI();
+    }
+
+    function checkHome() {
+      const home = loadHome();
+      if (home) executeCheck(home.lat, home.lon, "Home");
+    }
 
     function escapeHtml(value) {
       return String(value ?? "").replace(/[&<>"']/g, c => (
@@ -372,7 +482,7 @@
       }
     }
 
-    async function executeCheck(lat, lon) {
+    async function executeCheck(lat, lon, label = "Testing") {
       const statusIcon = document.getElementById("statusIcon");
       const statusText = document.getElementById("statusText");
       const coordsDisplay = document.getElementById("coordsDisplay");
@@ -382,7 +492,8 @@
 
       statusIcon.className = "status-icon";
       statusText.innerHTML = '<span class="spinner"></span> Querying Seattle City Light...';
-      coordsDisplay.innerText = `Testing: ${lat.toFixed(5)}, ${lon.toFixed(5)}`;
+      coordsDisplay.innerText = `${label}: ${lat.toFixed(5)}, ${lon.toFixed(5)}`;
+      document.getElementById("saveHomeWrap").style.display = "none";
       warnBox.style.display = "none";
 
       const scl = await checkSCL(lat, lon);
@@ -418,6 +529,9 @@
         statusText.innerText = "No Active SCL Outage Found";
         resultsCard.style.display = "none";
       }
+
+      lastChecked = { lat, lon };
+      refreshHomeUI();
     }
 
     function checkManualCoordinates() {
@@ -457,6 +571,9 @@
         { enableHighAccuracy: true, timeout: 10000 }
       );
     }
+
+    refreshHomeUI();
+    if (loadHome()) checkHome();
   </script>
 </body>
 </html>
